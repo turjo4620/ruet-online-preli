@@ -21,7 +21,15 @@ async def health() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
 
 
-@app.post("/decide")
+@app.post(
+    "/decide",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        }
+    },
+)
 async def decide(request: Request) -> JSONResponse:
     raw_bytes = await request.body()
     try:
