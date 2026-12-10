@@ -203,7 +203,7 @@ class RuleCompiler:
         if not api_key:
             return None
         chosen = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-        url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){chosen}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent?key={api_key}"
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.0,
             "responseMimeType": "application/json",
@@ -232,7 +232,7 @@ class RuleCompiler:
         if not api_key:
             return None
         chosen = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-        url = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
+        url = "https://api.groq.com/openai/v1/chat/completions"
         payload = {
             "model": chosen,
             "temperature": 0.0,
