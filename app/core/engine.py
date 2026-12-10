@@ -70,10 +70,16 @@ class SessionState:
     open_holds: Dict[int, OpenHold] = field(default_factory=dict)  # seq -> OpenHold
     events_by_seq: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     history: List[Dict[str, Any]] = field(default_factory=list)
-    ruleset: Dict[str, Any] = field(default_factory=lambda: {"version": "", "default": {"decision": "APPROVE", "reason": "NONE"}, "compiled_rules": []})
-    processed: Dict[int, Tuple[str, int, Dict[str, Any]]] = field(default_factory=dict)  # seq -> (canonical, status, body)
+    ruleset: Dict[str, Any] = field(
+        default_factory=lambda: {
+            "version": "",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "compiled_rules": [],
+        }
+    )
+    processed: Dict[int, Tuple[str, int, Dict[str, Any]]] = field(default_factory=dict)
     next_seq: int = 1
-    last_advance_time: float = field(default_factory=time.monotonic)
+    gap_wait_started: Optional[float] = None
     waiting_seqs: Dict[int, int] = field(default_factory=dict)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
 
@@ -91,7 +97,6 @@ class NightWatchEngine:
         session_id = raw_event.get("session_id")
         etype = raw_event.get("type")
 
-        # Look up existing session (if any) for validation
         session = self.sessions.get(session_id) if isinstance(session_id, str) else None
         session_accounts = set(session.accounts.keys()) if session is not None else None
 
@@ -102,12 +107,10 @@ class NightWatchEngine:
         seq: int = raw_event["seq"]
         canon = canonical_payload(raw_event)
 
-        # Handle SESSION_START (seq == 1)
         if etype == "SESSION_START":
             async with self._sessions_lock:
                 existing = self.sessions.get(session_id)
                 if existing is not None:
-                    # Idempotency check on duplicate SESSION_START
                     if seq in existing.processed:
                         prev_canon, prev_status, prev_body = existing.processed[seq]
                         if prev_canon == canon:
@@ -128,7 +131,6 @@ class NightWatchEngine:
                     )
                     self.sessions[session_id] = session
 
-            # Compile initial ruleset outside global lock, inside session condition
             async with session.cond:
                 if seq in session.processed:
                     prev_canon, prev_status, prev_body = session.processed[seq]
@@ -142,7 +144,6 @@ class NightWatchEngine:
                     session.ruleset = compiled
                     status, body = 200, dict(ACK_BODY)
                 except CompilationError:
-                    # Failed SESSION_START: night exists with config/accounts, empty rules
                     session.ruleset = {
                         "version": cfg["rules"].get("version", ""),
                         "default": cfg["rules"].get("default", {"decision": "APPROVE", "reason": "NONE"}),
@@ -154,14 +155,12 @@ class NightWatchEngine:
                 session.events_by_seq[seq] = raw_event
                 session.history.append(raw_event)
                 session.next_seq = max(session.next_seq, seq + 1)
-                session.last_advance_time = time.monotonic()
+                session.gap_wait_started = time.monotonic() if session.waiting_seqs else None
                 session.cond.notify_all()
                 return status, body
 
-        # Non-SESSION_START event
         assert session is not None
         async with session.cond:
-            # Fast-path idempotency / stale check
             if seq in session.processed:
                 prev_canon, prev_status, prev_body = session.processed[seq]
                 if prev_canon == canon:
@@ -171,9 +170,10 @@ class NightWatchEngine:
             if seq < session.next_seq:
                 return 409, {"error": "STALE_SEQ"}
 
-            # Out-of-order wait loop if seq > next_seq
             if seq > session.next_seq:
                 session.waiting_seqs[seq] = session.waiting_seqs.get(seq, 0) + 1
+                if session.gap_wait_started is None:
+                    session.gap_wait_started = time.monotonic()
                 try:
                     while True:
                         if seq in session.processed:
@@ -186,16 +186,16 @@ class NightWatchEngine:
                         if seq == session.next_seq:
                             break
 
-                        elapsed = time.monotonic() - session.last_advance_time
+                        if session.gap_wait_started is None:
+                            session.gap_wait_started = time.monotonic()
+                        elapsed = time.monotonic() - session.gap_wait_started
                         remaining = (session.gap_timeout_ms / 1000.0) - elapsed
 
                         if remaining <= 0:
                             lowest_waiting = min(session.waiting_seqs.keys())
                             if seq == lowest_waiting:
-                                # Skip missing seqs up to this seq
                                 session.next_seq = seq
                                 break
-                            # Yield briefly for lowest_waiting to run
                             try:
                                 await asyncio.wait_for(session.cond.wait(), timeout=0.05)
                             except asyncio.TimeoutError:
@@ -211,23 +211,22 @@ class NightWatchEngine:
                         session.waiting_seqs.pop(seq, None)
                     else:
                         session.waiting_seqs[seq] = cnt
+                    if not session.waiting_seqs:
+                        session.gap_wait_started = None
 
-            # Re-check idempotency in case a duplicate of this exact seq just finished
             if seq in session.processed:
                 prev_canon, prev_status, prev_body = session.processed[seq]
                 if prev_canon == canon:
                     return prev_status, prev_body
                 return 409, {"error": "PAYLOAD_MISMATCH"}
 
-            # Execute this event in exact seq order
             status, body = await self._process_in_order(session, raw_event)
 
-            # Store result, advance next_seq, notify all waiters
             session.processed[seq] = (canon, status, body)
             session.events_by_seq[seq] = raw_event
             session.history.append(raw_event)
             session.next_seq = seq + 1
-            session.last_advance_time = time.monotonic()
+            session.gap_wait_started = time.monotonic() if session.waiting_seqs else None
             session.cond.notify_all()
             return status, body
 
@@ -236,29 +235,24 @@ class NightWatchEngine:
     ) -> Tuple[int, Dict[str, Any]]:
         etype = event["type"]
 
-        # RULES_UPDATE
         if etype == "RULES_UPDATE":
             try:
                 compiled = await self.compiler.compile_ruleset(event["rules"])
                 session.ruleset = compiled
                 return 200, dict(ACK_BODY)
             except CompilationError:
-                # Previous ruleset stays in force
                 return 422, {"error": "COMPILATION_FAILED"}
 
-        # ANALYST_VERDICT
         if etype == "ANALYST_VERDICT":
             ref_seq = event["ref_seq"]
             verdict = event["verdict"]
             ref_event = session.events_by_seq.get(ref_seq)
 
-            # FRAUD on a TRANSFER permanently marks payee as confirmed_fraud
             if verdict == "FRAUD" and ref_event is not None and ref_event.get("type") == "TRANSFER":
                 cp_acc = (ref_event.get("counterparty") or {}).get("account_id")
                 if cp_acc:
                     session.confirmed_fraud_payees.add(cp_acc)
 
-            # Money effect only if open HOLD
             hold = session.open_holds.get(ref_seq)
             if hold is not None and not hold.resolved:
                 hold.resolved = True
@@ -270,7 +264,6 @@ class NightWatchEngine:
 
             return 200, dict(ACK_BODY)
 
-        # Non-money events
         if etype not in MONEY_IN_TYPES and etype not in MONEY_OUT_TYPES:
             return 200, dict(ACK_BODY)
 
@@ -290,7 +283,6 @@ class NightWatchEngine:
                 "explanation": _build_explanation("APPROVE", ["NONE"], []),
             }
 
-        # Money-out events
         bal_before = session.accounts[account_id]
 
         # Step 2: Frozen account

@@ -19,17 +19,7 @@ VALID_REASONS = {
     "NONE",
 }
 
-SYSTEM_PROMPT = """You are an exact compiler for the Byte City Bank "Night Watch" Rule Language.
-Convert ONE English fraud rule into ONE JSON object with this EXACT schema:
-{
-  "when": <condition>,
-  "then": {
-    "decision": "APPROVE" | "HOLD" | "DECLINE",
-    "reason": "ACCOUNT_TAKEOVER" | "MULE_ACTIVITY" | "SOCIAL_ENGINEERING_SCAM" | "CARD_TESTING" | "DORMANT_REACTIVATION" | "NONE",
-    "freeze": true | false
-  },
-  "stop": true | false
-}
+KEYWORD_TABLE_PROMPT = """You are an exact compiler for the Byte City Bank "Night Watch" Rule Language.
 
 Condition grammar (at most 5 levels):
 - Leaf: {"fact": "<keyword>", "op": "<op>", "value": <val>}
@@ -38,23 +28,29 @@ Condition grammar (at most 5 levels):
 - Any: {"any": [<cond>, ...]}
 - Not: {"not": <cond>}
 
-Operators:
-- "eq", "neq": exact equality (strict JSON types: string, integer, boolean; NEVER convert "the string \\"7000\\"" to int or "the number 1" to bool).
-- "gt" ("more than X"), "gte" ("X or more", "at least X"), "lt" ("less than X"), "lte" ("X or less", "no more than X"): integer comparisons.
-- "in" ("is one of"), "not_in" ("is none of", even for a 1-element list like 'is none of these: "BD"'): value MUST be a JSON array.
-- "contains_any" ("contains any of these, ignoring case: ..."): value MUST be an array of strings.
-- "is_missing" ("is missing or null").
-- "not": "it is not the case that ...".
-- Empty groups: "all of an empty list of conditions" -> {"all": []}; "any of an empty list" -> {"any": []}; "one of an empty list of values" -> op "in", value [].
+CRITICAL CONVENTIONS:
+1. Strict JSON types:
+   - Booleans are true / false. Numbers are integers. Strings are strings.
+   - If the text explicitly names a mismatched type like 'the number 1' -> integer 1 (NOT true); 'the string "7000"' -> string "7000" (NOT 7000).
+2. Operators:
+   - "eq" ("equals", "is"): exact equality.
+   - "neq" ("is not equal to", "is something other than"): exact inequality.
+   - "gt" ("more than X"), "gte" ("X or more", "at least X"), "lt" ("less than X"), "lte" ("X or less", "no more than X"): integer comparisons.
+   - "in" ("is one of"), "not_in" ("is none of", EVEN for a 1-element list like 'is none of these: "BD"'): value MUST be a JSON array.
+   - "contains_any" ("contains any of these, ignoring case: ..."): value MUST be an array of strings, preserving exact case, spacing, and Bangla characters inside double quotes.
+   - "is_missing" ("is missing or null").
+   - "not": "it is not the case that ..." wraps the entire negated group.
+   - Empty lists/groups: "one of an empty list of values" -> op "in", value []; "all of an empty list of conditions" -> {"all": []}; "any of an empty list of conditions" -> {"any": []}.
+3. Undefined features/windows:
+   - ONLY use the exact keywords listed below.
+   - If a rule mentions a concept or window NOT in the table (e.g., "risk score", or outgoing payments in 45 minutes when only 10/15/20/25/30/60 exist), NEVER approximate it with a different keyword—use "unknown.<short_name>" so it evaluates as missing.
+4. Outcomes:
+   - Decision: "approve" -> "APPROVE", "hold" -> "HOLD", "decline" -> "DECLINE".
+   - Reason: "account takeover" -> "ACCOUNT_TAKEOVER", "mule activity" -> "MULE_ACTIVITY", "social engineering scam" -> "SOCIAL_ENGINEERING_SCAM", "card testing" -> "CARD_TESTING", "dormant reactivation" -> "DORMANT_REACTIVATION", "no fraud reason" -> "NONE".
+   - Freeze: "and freeze the account" -> freeze: true (ONLY on DECLINE; otherwise freeze: false).
+   - Stop: "don't check any further rules" -> stop: true; "keep checking the rest" -> stop: false.
 
-Outcome conventions:
-- "approve" -> "APPROVE"; "hold" -> "HOLD"; "decline" -> "DECLINE".
-- Reasons: "account takeover" -> ACCOUNT_TAKEOVER, "mule activity" -> MULE_ACTIVITY, "social engineering scam" -> SOCIAL_ENGINEERING_SCAM, "card testing" -> CARD_TESTING, "dormant reactivation" -> DORMANT_REACTIVATION, "no fraud reason" -> NONE.
-- "and freeze the account" -> freeze: true (only on DECLINE; otherwise freeze: false).
-- "and don't check any further rules" -> stop: true; "and keep checking the rest" -> stop: false.
-
-COMPLETE KEYWORD TABLE (use ONLY these exact keywords; if the text mentions a concept NOT in this table, use a descriptive unknown keyword like "unknown.<name>" so it evaluates as missing):
-
+COMPLETE KEYWORD TABLE:
 Event types (for event.type):
 LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
 
@@ -121,8 +117,31 @@ History features (EXACT names & windows only; outgoing payments = transfers, MFS
 - f.senders_15m: distinct account_id among TRANSFER to same payee account in 15m (incl. current)
 - f.senders_to_cp_60m: distinct account_id among TRANSFER to same payee account in 60m (incl. current)
 - f.small_card_10m: count earlier CARD_TXN of same card with amount <= 100 in 10m
-- f.tr_max_60m: max amount of earlier TRANSFER of same account in 60m
+- f.tr_max_60m: max amount of earlier TRANSFER of same account in 60m"""
 
+SINGLE_SYSTEM_PROMPT = KEYWORD_TABLE_PROMPT + """
+
+Convert ONE English fraud rule into ONE JSON object:
+{
+  "when": <condition>,
+  "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "<REASON>", "freeze": true|false},
+  "stop": true|false
+}
+Return ONLY valid JSON with no markdown fences and no extra text."""
+
+BATCH_SYSTEM_PROMPT = KEYWORD_TABLE_PROMPT + """
+
+Convert ALL numbered English fraud rules in the input JSON array into ONE JSON object:
+{
+  "rules": [
+    {
+      "idx": <integer matching input idx>,
+      "when": <condition>,
+      "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "<REASON>", "freeze": true|false},
+      "stop": true|false
+    }
+  ]
+}
 Return ONLY valid JSON with no markdown fences and no extra text."""
 
 
@@ -195,51 +214,53 @@ class RuleCompiler:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.5))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(6.5, connect=2.5))
         return self._client
 
-    async def _call_gemini(self, text: str, model: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    async def _raw_gemini(
+        self, system_prompt: str, user_prompt: str, model: str, timeout: float = 5.5
+    ) -> Optional[Any]:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             return None
-        chosen = model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent?key={api_key}"
-        gen_cfg: Dict[str, Any] = {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-        }
-        if "2.5" in chosen:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={api_key}"
+        )
         payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": f"Compile this rule:\n{text}"}]}],
-            "generationConfig": gen_cfg,
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
         }
         try:
-            resp = await self._get_client().post(url, json=payload, timeout=5.0)
+            resp = await self._get_client().post(url, json=payload, timeout=timeout)
             if resp.status_code != 200:
-                print(f"[compiler] Gemini ({chosen}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
+                print(f"[compiler] Gemini ({model}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
                 return None
             data = resp.json()
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
-            return validate_compiled_rule(json.loads(_strip_json_fences(raw)))
+            return json.loads(_strip_json_fences(raw))
         except Exception as e:
-            print(f"[compiler] Gemini ({chosen}) exception: {e}", flush=True)
+            print(f"[compiler] Gemini ({model}) exception: {e}", flush=True)
             return None
 
-    async def _call_groq(self, text: str, model: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    async def _raw_groq(
+        self, system_prompt: str, user_prompt: str, model: str, timeout: float = 4.0
+    ) -> Optional[Any]:
         api_key = os.getenv("GROQ_API_KEY", "").strip()
         if not api_key:
             return None
-        chosen = model or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
         url = "https://api.groq.com/openai/v1/chat/completions"
         payload = {
-            "model": chosen,
+            "model": model,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Compile this rule:\n{text}"},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
             ],
         }
         try:
@@ -247,22 +268,20 @@ class RuleCompiler:
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
-                timeout=3.5,
+                timeout=timeout,
             )
             if resp.status_code != 200:
-                print(f"[compiler] Groq ({chosen}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
+                print(f"[compiler] Groq ({model}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
                 return None
             data = resp.json()
             raw = data["choices"][0]["message"]["content"]
-            return validate_compiled_rule(json.loads(_strip_json_fences(raw)))
+            return json.loads(_strip_json_fences(raw))
         except Exception as e:
-            print(f"[compiler] Groq ({chosen}) exception: {e}", flush=True)
+            print(f"[compiler] Groq ({model}) exception: {e}", flush=True)
             return None
 
     def _offline_fallback(self, text: str) -> Optional[Dict[str, Any]]:
-        """
-        Lightweight fallback used ONLY when no LLM keys are configured (e.g., offline unit tests).
-        """
+        """Offline fallback used ONLY when no LLM keys are configured (for local unit tests)."""
         t = text.lower()
         if "decline" in t:
             decision = "DECLINE"
@@ -339,25 +358,92 @@ class RuleCompiler:
         if text in self._cache:
             return self._cache[text]
 
-        # Primary: Gemini 2.5 Flash -> Backup 1: Groq 70B -> Backup 2: Gemini 2.5 Flash Lite
-        res = await self._call_gemini(text)
-        if res is None:
-            res = await self._call_groq(text)
-        if res is None:
-            res = await self._call_gemini(text, model="gemini-3.6-flash")
-        if res is None and not (os.getenv("GEMINI_API_KEY") or os.getenv("GROQ_API_KEY")):
-            res = self._offline_fallback(text)
+        primary_gemini = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        backup_gemini = os.getenv("GEMINI_BACKUP_MODEL", "gemini-3.6-flash").strip()
+        primary_groq = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+        backup_groq = os.getenv("GROQ_BACKUP_MODEL", "llama-3.1-8b-instant").strip()
 
-        if res is None:
-            raise CompilationError(f"Failed to compile rule: {text[:80]}")
+        user_prompt = f"Compile this rule:\n{text}"
+        attempts = [
+            lambda: self._raw_gemini(SINGLE_SYSTEM_PROMPT, user_prompt, primary_gemini, timeout=5.0),
+            lambda: self._raw_groq(SINGLE_SYSTEM_PROMPT, user_prompt, primary_groq, timeout=3.5),
+            lambda: self._raw_gemini(SINGLE_SYSTEM_PROMPT, user_prompt, backup_gemini, timeout=5.0),
+            lambda: self._raw_groq(SINGLE_SYSTEM_PROMPT, user_prompt, backup_groq, timeout=3.0),
+        ]
 
-        self._cache[text] = res
-        return res
+        for fn in attempts:
+            raw_obj = await fn()
+            if raw_obj is not None:
+                try:
+                    compiled = validate_compiled_rule(raw_obj)
+                    self._cache[text] = compiled
+                    return compiled
+                except CompilationError as e:
+                    print(f"[compiler] Validation failed on single rule: {e}", flush=True)
+
+        if not (os.getenv("GEMINI_API_KEY") or os.getenv("GROQ_API_KEY")):
+            fb = self._offline_fallback(text)
+            if fb is not None:
+                self._cache[text] = fb
+                return fb
+
+        raise CompilationError(f"Failed to compile rule: {text[:80]}")
+
+    async def _compile_batch(self, texts: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Compile multiple uncached rule texts in ONE single LLM call to save RPM & latency."""
+        if not (os.getenv("GEMINI_API_KEY") or os.getenv("GROQ_API_KEY")):
+            return {}
+
+        primary_gemini = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        backup_gemini = os.getenv("GEMINI_BACKUP_MODEL", "gemini-3.6-flash").strip()
+        primary_groq = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+
+        items = [{"idx": i, "text": t} for i, t in enumerate(texts)]
+        user_prompt = "Compile these rules:\n" + json.dumps(items, ensure_ascii=False)
+
+        attempts = [
+            lambda: self._raw_gemini(BATCH_SYSTEM_PROMPT, user_prompt, primary_gemini, timeout=5.5),
+            lambda: self._raw_groq(BATCH_SYSTEM_PROMPT, user_prompt, primary_groq, timeout=4.0),
+            lambda: self._raw_gemini(BATCH_SYSTEM_PROMPT, user_prompt, backup_gemini, timeout=5.5),
+        ]
+
+        for fn in attempts:
+            raw_obj = await fn()
+            if not isinstance(raw_obj, dict) or not isinstance(raw_obj.get("rules"), list):
+                continue
+            out: Dict[str, Dict[str, Any]] = {}
+            for entry in raw_obj["rules"]:
+                if not isinstance(entry, dict):
+                    continue
+                idx = entry.get("idx")
+                if not isinstance(idx, int) or idx < 0 or idx >= len(texts):
+                    continue
+                try:
+                    compiled = validate_compiled_rule(entry)
+                    out[texts[idx]] = compiled
+                    self._cache[texts[idx]] = compiled
+                except CompilationError:
+                    continue
+            if len(out) == len(texts):
+                return out
+        return {}
 
     async def compile_ruleset(self, ruleset: Dict[str, Any]) -> Dict[str, Any]:
         raw_rules = ruleset.get("rules", [])
         if not isinstance(raw_rules, list):
             raise CompilationError("rules is not a list")
+
+        # Collect unique uncached enabled rule texts
+        uncached_texts: List[str] = []
+        for r in raw_rules:
+            if r.get("enabled", True):
+                txt = r["text"]
+                if txt not in self._cache and txt not in uncached_texts:
+                    uncached_texts.append(txt)
+
+        # If 2+ uncached rules, batch them into 1 single LLM call first!
+        if len(uncached_texts) >= 2:
+            await self._compile_batch(uncached_texts)
 
         async def _compile_one(r: Dict[str, Any]) -> Dict[str, Any]:
             if not r.get("enabled", True):
