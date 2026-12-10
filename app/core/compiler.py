@@ -195,41 +195,46 @@ class RuleCompiler:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.5))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.5))
         return self._client
 
-    async def _call_gemini(self, text: str) -> Optional[Dict[str, Any]]:
+    async def _call_gemini(self, text: str, model: Optional[str] = None) -> Optional[Dict[str, Any]]:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             return None
-        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        chosen = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){chosen}:generateContent?key={api_key}"
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        }
+        if "2.5" in chosen:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         payload = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": f"Compile this rule:\n{text}"}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": gen_cfg,
         }
         try:
-            resp = await self._get_client().post(url, json=payload, timeout=4.5)
+            resp = await self._get_client().post(url, json=payload, timeout=5.0)
             if resp.status_code != 200:
+                print(f"[compiler] Gemini ({chosen}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
                 return None
             data = resp.json()
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
             return validate_compiled_rule(json.loads(_strip_json_fences(raw)))
-        except Exception:
+        except Exception as e:
+            print(f"[compiler] Gemini ({chosen}) exception: {e}", flush=True)
             return None
 
-    async def _call_groq(self, text: str) -> Optional[Dict[str, Any]]:
+    async def _call_groq(self, text: str, model: Optional[str] = None) -> Optional[Dict[str, Any]]:
         api_key = os.getenv("GROQ_API_KEY", "").strip()
         if not api_key:
             return None
-        model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-        url = "https://api.groq.com/openai/v1/chat/completions"
+        chosen = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+        url = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
         payload = {
-            "model": model,
+            "model": chosen,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -245,20 +250,20 @@ class RuleCompiler:
                 timeout=3.5,
             )
             if resp.status_code != 200:
+                print(f"[compiler] Groq ({chosen}) HTTP {resp.status_code}: {resp.text[:300]}", flush=True)
                 return None
             data = resp.json()
             raw = data["choices"][0]["message"]["content"]
             return validate_compiled_rule(json.loads(_strip_json_fences(raw)))
-        except Exception:
+        except Exception as e:
+            print(f"[compiler] Groq ({chosen}) exception: {e}", flush=True)
             return None
 
     def _offline_fallback(self, text: str) -> Optional[Dict[str, Any]]:
         """
         Lightweight fallback used ONLY when no LLM keys are configured (e.g., offline unit tests).
-        Supports the Night 0 rules and simple test rules.
         """
         t = text.lower()
-        # Outcome parsing
         if "decline" in t:
             decision = "DECLINE"
         elif "hold" in t:
@@ -289,7 +294,6 @@ class RuleCompiler:
         else:
             return None
 
-        # Night 0 R-ATO-02 pattern
         if "sim" in t and "60 minutes" in t and "never paid before" in t and "50000" in t and "10 minutes" in t:
             return validate_compiled_rule({
                 "when": {
@@ -308,7 +312,6 @@ class RuleCompiler:
                 "stop": stop,
             })
 
-        # Night 0 R-ATO-03 pattern
         if "failed to log in 2 or more times in the 45 minutes" in t and "60 minutes" in t:
             return validate_compiled_rule({
                 "when": {
@@ -321,7 +324,6 @@ class RuleCompiler:
                 "stop": stop,
             })
 
-        # Simple amount >= X rule for offline unit tests
         m = re.search(r"amount is (?:at least |)(\d+)", t)
         if m:
             amt = int(m.group(1))
@@ -337,10 +339,12 @@ class RuleCompiler:
         if text in self._cache:
             return self._cache[text]
 
-        # Try Gemini primary, then Groq fallback
+        # Primary: Gemini 2.5 Flash -> Backup 1: Groq 70B -> Backup 2: Gemini 2.5 Flash Lite
         res = await self._call_gemini(text)
         if res is None:
             res = await self._call_groq(text)
+        if res is None:
+            res = await self._call_gemini(text, model="gemini-2.5-flash-lite")
         if res is None and not (os.getenv("GEMINI_API_KEY") or os.getenv("GROQ_API_KEY")):
             res = self._offline_fallback(text)
 
@@ -355,7 +359,6 @@ class RuleCompiler:
         if not isinstance(raw_rules, list):
             raise CompilationError("rules is not a list")
 
-        # Only enabled rules strictly need compilation, but compiling all ensures well-formedness
         async def _compile_one(r: Dict[str, Any]) -> Dict[str, Any]:
             if not r.get("enabled", True):
                 return {
