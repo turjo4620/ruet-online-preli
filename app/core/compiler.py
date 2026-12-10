@@ -202,7 +202,7 @@ class RuleCompiler:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
             return None
-        chosen = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        chosen = model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent?key={api_key}"
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.0,
@@ -231,7 +231,7 @@ class RuleCompiler:
         api_key = os.getenv("GROQ_API_KEY", "").strip()
         if not api_key:
             return None
-        chosen = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+        chosen = model or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
         url = "https://api.groq.com/openai/v1/chat/completions"
         payload = {
             "model": chosen,
@@ -344,7 +344,7 @@ class RuleCompiler:
         if res is None:
             res = await self._call_groq(text)
         if res is None:
-            res = await self._call_gemini(text, model="gemini-2.5-flash-lite")
+            res = await self._call_gemini(text, model="gemini-3.6-flash")
         if res is None and not (os.getenv("GEMINI_API_KEY") or os.getenv("GROQ_API_KEY")):
             res = self._offline_fallback(text)
 
